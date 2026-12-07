@@ -23,7 +23,28 @@ Default install paths:
 | `z_sub` | Subscriber — prints received samples via `DebugP_log` | `t3/pub/**` |
 | `z_pubsub` | Both combined — two separate FreeRTOS tasks | `t3/pubsub/tx` / `t3/pubsub/rx` |
 
-All examples use **peer mode + UDP multicast** (`udp/224.0.0.224:7446#iface=rp0` in IPC mode, `#iface=en0` or similar for CPSW mode).
+Session mode and locator are shared by all examples and set in
+[`common/zenoh_session_config.h`](common/zenoh_session_config.h):
+
+| Build | Default mode | Locator |
+|---|---|---|
+| IPC (`-DZENOH_TI_AM67A_IPC=ON`) | **client** of `zenohd` on the A53 | `udp/192.168.200.2:7447` |
+| CPSW | peer, UDP multicast | `udp/224.0.0.224:7448#iface=ti0` |
+
+Override any of them at build time, for example
+`target_compile_definitions(z_pubsub PRIVATE CLIENT_OR_PEER=1)` for peer mode
+(`udp/224.0.0.224:7448#iface=rp0` in IPC mode), or `ZENOH_ROUTER_LOCATOR="udp/..."`.
+
+- TCP is disabled on this platform, so the client locator is `udp/`.
+- zenoh-pico rejects UDP multicast locators without `#iface=`; `z_open()` then
+  fails immediately with `_Z_ERR_CONFIG_LOCATOR_INVALID`.
+- The multicast transport uses port 7448. 7446 is the multicast *scouting*
+  port, and `zenohd` listens on UDP 7447 on all interfaces, so a zenoh peer on
+  the same Linux host cannot bind a 7447 group (`Address already in use`).
+- Peer mode does not negotiate the batch size (see
+  [Peer mode](#peer-mode-udp-multicast) below).
+- `zenoh_session_open()` retries `z_open()` every 2 s (`ZENOH_OPEN_RETRY_MS`,
+  `ZENOH_OPEN_MAX_TRIES`), because the R5F usually boots before `zenohd`.
 
 The examples support two transport backends selectable at build time:
 
@@ -110,7 +131,17 @@ target_compile_definitions(z_pub PRIVATE
     RPMSG_NETIF_GW="192.168.100.2")
 ```
 
-**MTU**: The default VirtIO VRING buffer is 512 bytes -> RPMsg payload max = 496 bytes -> IP MTU = **478 bytes** (496 − 14 ETH_HLEN − 4 ETH_FCS). zenoh-pico's `Z_FEATURE_FRAGMENTATION=1` (already enabled) handles messages larger than the MTU transparently.
+**MTU**: The default VirtIO VRING buffer is 512 bytes -> RPMsg payload max = 496 bytes -> IP MTU = **478 bytes** (496 − 14 ETH_HLEN − 4 ETH_FCS).
+
+In IPC builds `cmake/platforms/ti_am67a.cmake` defaults `BATCH_UNICAST_SIZE`
+and `BATCH_MULTICAST_SIZE` to **450** (478 − 20 IP − 8 UDP), so every zenoh
+batch fits in one frame and zenoh fragments large messages itself
+(`Z_FEATURE_FRAGMENTATION=1`, up to `FRAG_MAX_SIZE` = 4096 B). `zenohd` adopts
+the smaller batch size during session setup. With 2048-byte batches the
+datagrams were IP-fragmented, and Linux's default `fq_codel` qdisc on `rpmsg0`
+can reorder non-first IP fragments against the next datagram (they carry no
+UDP ports and hash into another flow); zenoh-pico then dropped the message as
+out of order.
 
 ### Build — IPC mode
 
@@ -158,8 +189,6 @@ sudo insmod rpmsg_net.ko
 sudo ip addr add 192.168.200.2/30 dev rpmsg0
 sudo ip link set rpmsg0 up
 
-# Add multicast route if using peer mode
-sudo ip route add 224.0.0.0/4 dev rpmsg0
 ```
 
 When the R5F firmware boots it announces the `"rpmsg-enet"` service; `rpmsg_net.ko` matches on that name and the `rpmsg0` device becomes active.
@@ -187,17 +216,81 @@ cmake --build build_linux_aarch64 --target examples -j$(nproc)
 
 Ensure `rpmsg0` is configured (step 4 above), then:
 
-```bash
-# Option A — zenoh-pico CLI peer (no router needed):
-z_sub -m peer -l "udp/224.0.0.224:7446#iface=rpmsg0" -k "t3/pubsub/tx"
-z_pub -m peer -l "udp/224.0.0.224:7446#iface=rpmsg0" -k "t3/pubsub/rx" -v "hello from linux"
+The IPC examples are clients of a `zenohd` router on the A53. `zenohd` must
+listen on UDP on all interfaces (`udp/0.0.0.0:7447` or `udp/[::]:7447`), since
+`rpmsg0` only gets its address after the R5F has booted:
 
-# Option B — zenohd router (default config scans 224.0.0.224:7446):
-zenohd
+```bash
+zenohd -l tcp/[::]:7447 -l udp/[::]:7447
 ```
 
+The router bridges the R5F into the rest of the Zenoh network, e.g. from a PC
+reaching the board over USB or Wi-Fi:
+
+```bash
+z_sub -m client -e tcp/192.168.7.2:7447 -k 't3/pubsub/tx'         # R5F -> PC
+z_put -m client -e tcp/192.168.7.2:7447 -k t3/pubsub/rx -p hello  # PC -> R5F
+```
+
+#### Peer mode (UDP multicast)
+
+For peer mode instead (no router), build with `CLIENT_OR_PEER=1`. Multicast
+peers do not negotiate the batch size: every peer of the group must use the
+same value as the R5F (`BATCH_MULTICAST_SIZE`, 450 B in IPC builds), otherwise
+its JOIN is ignored and nothing is exchanged.
+
+```bash
+# zenoh-pico on Linux, built with -DBATCH_MULTICAST_SIZE=450
+z_sub -m peer -l "udp/224.0.0.224:7448#iface=rpmsg0" -k "t3/pubsub/tx"
+
+# zenoh (Rust) 1.10
+z_sub -m peer --no-multicast-scouting -l "udp/224.0.0.224:7448#iface=rpmsg0" \
+      --cfg 'transport/link/tx/batch_size:450' -k "t3/pubsub/tx"
+```
+
+Tested on the O1 with zenoh 1.10.2 on the A53:
+
+- R5F -> Rust peer: works with `batch_size: 450`; with the default (8192) the
+  R5F ignores the JOIN and nothing is received.
+- Rust peer -> R5F: only messages that fit in one 450 B batch arrive. zenoh
+  1.10 announces the configured `batch_size` in its JOIN but still sends
+  multicast batches up to the link MTU (65487 B on Linux): a 1500 B message
+  leaves as one 1523 B datagram, which the R5F cannot receive. The R5F drops
+  such a batch and keeps the session.
+- Larger messages in both directions need client mode, where the batch size is
+  negotiated with `zenohd`.
+
+Notes: `rpmsg_net` creates `rpmsg0` without the `MULTICAST` flag; joining a
+group still works. Adding `224.0.0.0/4 dev rpmsg0` as a route is not needed
+when the locator names the interface, and it would capture all other
+multicast traffic of the board.
+
 > **Common mistake**: `zenohd -l udp/192.168.200.2:7447` fails with `EADDRNOTAVAIL` (os error 99)
-> if `rpmsg0` is not yet configured. Use `zenohd` without `-l`, or `zenohd -l udp/0.0.0.0:7447`.
+> if `rpmsg0` is not yet configured. Listen on `0.0.0.0` / `[::]` instead.
+
+#### Stopping and reloading the firmware
+
+The firmware answers the remoteproc shutdown request, so another image can be
+loaded without a reboot:
+
+```bash
+echo stop > /sys/class/remoteproc/remoteproc3/state     # main-r5fss0-0
+echo zenoh/other.out > /sys/class/remoteproc/remoteproc3/firmware
+echo start > /sys/class/remoteproc/remoteproc3/state
+```
+
+On `stop`, the Linux `k3_r5_remoteproc` driver sends `RP_MBOX_SHUTDOWN` over
+the mailbox and waits 5 s for `RP_MBOX_SHUTDOWN_ACK`, then for the core to be
+in WFI. `rpmsg_lwip_netif.c` registers for that message, runs
+`System_deinit()`, sends the ACK and parks the core in WFI (as in the MCU+ SDK
+`ipc_rpmsg_echo_linux` example). Without this, `stop` fails with
+`timeout waiting for rproc completion event` and only a reboot helps. A core
+that has hit an assert cannot answer either.
+
+Each boot uses a new zenoh ZID and UDP source port (the random generator is
+seeded from the GTC counter, see `src/system/ti_am67a/system.c`). `zenohd`
+keeps the old session until its lease (10 s) expires; that does not disturb
+the new one.
 
 ### Device tree / VRING carveout
 
@@ -234,16 +327,25 @@ void putchar_(char character) {
 }
 ```
 
-### lwIP pbuf allocation
+### lwIP receive buffers
 
-The SDK's `lwipopts.h` sets `PBUF_POOL_SIZE = 0` because the CPSW driver uses custom DMA pbufs. The RPMsg netif uses software-copy receive, so it must allocate from the heap instead:
+The SDK's prebuilt lwIP has `PBUF_POOL_SIZE = 0` (the CPSW driver brings its
+own DMA pbufs) and allocates `PBUF_RAM` from three malloc pools (25×128 B,
+18×1568 B, 4×4096 B, `MEM_USE_POOLS`). Only the 18 blocks of 1568 B hold a
+received frame, and TX uses them too. A burst of a few fragmented zenoh
+messages filled them: 10 concurrent 4000 B messages from the host caused 44
+allocation failures.
 
-```c
-// rpmsg_lwip_netif.c — use PBUF_RAM, not PBUF_POOL
-struct pbuf *p = pbuf_alloc(PBUF_RAW, rx_len, PBUF_RAM);
-```
+The pool sizes are compiled into the SDK library, so `rpmsg_lwip_netif.c`
+keeps received frames in its own pool of custom pbufs instead
+(`RPMSG_NETIF_RX_BUFS`, default 64 × 496 B, `pbuf_alloced_custom()` like the
+CPSW lwIP glue). When the pool is empty the receive task waits up to
+`RPMSG_NETIF_RX_WAIT_MS` (500 ms) instead of dropping the frame. The frames
+stay in the VRING and `rpmsg_net` on Linux holds back further transmits. With
+it, 3 × 100 concurrent 4000 B messages were all delivered.
 
-Custom memory pools are available (25×128 B, 18×1568 B, 4×4096 B) and handle all normal frame sizes (42-byte ARP, 329-byte zenoh SCOUT, etc.).
+Build with `-DRPMSG_NETIF_STATS_PERIOD_MS=3000` to log the RX pool low-water
+mark, drops and the lwIP pool and UDP counters every 3 s.
 
 ### lwIP core lock
 
@@ -295,7 +397,8 @@ main()
                       │     ├── RPMessage_waitForLinuxReady()
                       │     ├── RPMessage_construct()
                       │     ├── RPMessage_announce("rpmsg-enet")
-                      │     └── xTaskCreateStatic(rpmsg_rx)  <- recv loop
+                      │     ├── xTaskCreateStatic(rpmsg_rx)  <- recv loop
+                      │     └── xTaskCreateStatic(rproc_stop) <- remoteproc shutdown
                       └── rpmsg_lwip_netif_wait_peer()  <- waits for first frame
                     z_open(session)
                     zp_start_read_task / zp_start_lease_task
@@ -338,7 +441,8 @@ Inside `rpmsg_lwip_netif_init()`:
 2. `RPMessage_construct()` — opens local endpoint `RPMSG_NETIF_ENDPT` (default: 14)
 3. `RPMessage_announce(CSL_CORE_ID_A53SS0_0, RPMSG_NETIF_ENDPT, "rpmsg-enet")` — advertises the service; `rpmsg_net.ko` matches on `"rpmsg-enet"` and probes the device
 4. Spawns `rpmsg_rx` FreeRTOS task (calls `RPMessage_recv` in a loop; injects frames into lwIP via `netif->input()`)
-5. Sets `netif->mtu = 478`, `netif->output = etharp_output`, `netif->linkoutput = _netif_linkoutput`
+5. Creates the `rproc_stop` task and registers for `IPC_NOTIFY_RP_MBOX_SHUTDOWN` (see [Stopping and reloading the firmware](#stopping-and-reloading-the-firmware))
+6. Sets `netif->mtu = 478`, `netif->output = etharp_output`, `netif->linkoutput = _netif_linkoutput`
 
 ### Memory map (linker file)
 
@@ -378,10 +482,18 @@ Stack size: 16 KB | Heap size: 64 KB
 | `rpmsg0` device does not appear | Kernel module not loaded, or R5F firmware not booted yet | Boot R5F first, then `insmod rpmsg_net.ko`; check `dmesg` for `rpmsg_net` probe messages |
 | `trace0` is empty even though `virtio0: rpmsg host is online` | `putchar(character)` semihosting hang in `putchar_()` | Ensure `example_ipc.syscfg` has `enableCssLog=false` and `enableUartLog=false`; SysConfig must regenerate `ti_dpl_config.c` |
 | `trace0` is empty (wrong MPU attributes) | IPC region marked as Device (tex=0) instead of NonCached (tex=1) | Set `attributes = "NonCached"` in `example_ipc.syscfg` for both IPC MPU regions |
-| `pbuf_alloc failed (dropped N bytes)` — ARP/zenoh drops | SDK `PBUF_POOL_SIZE=0`; pool pbufs unavailable | `rpmsg_lwip_netif.c` must use `pbuf_alloc(PBUF_RAW, rx_len, PBUF_RAM)` — already fixed |
-| `z_open failed` (immediate, before network traffic) | UDP multicast locator missing `#iface=rp0` | Set `MULTICAST_EP "udp/224.0.0.224:7446#iface=rp0"` in `main.c` |
+| `no RX buffer for 500 ms, frame dropped` | The application does not read fast enough | Raise `RPMSG_NETIF_RX_BUFS`; check with `-DRPMSG_NETIF_STATS_PERIOD_MS` |
+| `echo stop > .../state`: `Device or resource busy`, `timeout waiting for rproc completion event` | Firmware without the shutdown handler, or the core hit an assert | Reboot; current firmware handles `stop` |
+| Two boards / restarts with the same ZID | Unseeded `rand()` in older builds | Fixed: seeded from the GTC counter |
+| Peer mode: nothing received, `Ignoring JOIN from incompatible peer (batch size 8192, expected 450)` | Peer uses another multicast batch size | Set the peer's batch size to 450 (`transport/link/tx/batch_size`) |
+| Peer mode: `Dropping malformed batch` | A peer sent a batch larger than 450 B (zenoh 1.10 Rust does for large messages) | Use client mode for large messages |
+| zenoh peer on Linux: `Address already in use` on `224.0.0.224:7447` | `zenohd` listens on UDP 7447 | Use port 7448 (default now) |
+| `z_open failed` (immediate, before network traffic) | UDP multicast locator missing `#iface=rp0` | Use `common/zenoh_session_config.h` (adds `#iface=rp0`) |
+| `z_open failed (-120)` once, then `session open` | R5F booted before `zenohd` | Expected; `zenoh_session_open()` retries |
+| `Not enough memory to allocate transport defragmentation buffer`, then `Read task failed, closing session` | Largest pool block was 4096 B with a 4-byte header, so the 4096 B defragmentation buffer did not fit | Fixed: `Z_POOL_C3_BLOCK_SIZE` is sized from `Z_FRAG_MAX_SIZE` / `Z_BATCH_*_SIZE` |
+| `First fragment received without the start marker` / `Reliable message dropped because it is out of order` | IP fragments reordered by `fq_codel` on `rpmsg0` | Keep the IPC default batch size of 450 B |
 | `Function called without core lock` assertion in `sys_arch.c` | Direct lwIP internal calls without `LOCK_TCPIP_CORE()` | `udp_multicast_lwip.c` wraps `netif_find()` with core lock — already fixed; do not call lwIP internals without the lock |
-| `ping 192.168.200.1` → Destination Host Unreachable | ARP dropped due to `pbuf_alloc failed` | Fix pbuf issue above; confirm `rpmsg0` has IP and is up |
+| `ping 192.168.200.1` → Destination Host Unreachable | `rpmsg0` has no address or is down | Confirm `rpmsg0` has its IP and is up |
 | Peer not ready after 15 s | Linux never sent first frame | Check `ip link set rpmsg0 up`; verify `ip addr` on `rpmsg0`; try `ping 192.168.200.1` from Linux |
-| Large zenoh messages dropped | MTU mismatch | Confirm `rpmsg_net.ko` was built from `tools/rpmsg_net/` (fixed 512-byte VRING size, 478-byte MTU) |
+| Large zenoh messages dropped | MTU mismatch, or payload > `FRAG_MAX_SIZE` (4096 B incl. headers) | Confirm `rpmsg_net.ko` (512-byte VRING, 478-byte MTU); raise `-DFRAG_MAX_SIZE` for bigger payloads |
 | Linker: undefined `enet_cpsw` symbols in IPC mode | Old build directory used | Reconfigure with `-DZENOH_TI_AM67A_IPC=ON` in a fresh build dir |
