@@ -22,6 +22,7 @@ Default install paths:
 | `z_pub` | Publisher — sends a message every second | `t3/pub/data` |
 | `z_sub` | Subscriber — prints received samples via `DebugP_log` | `t3/pub/**` |
 | `z_pubsub` | Both combined — two separate FreeRTOS tasks | `t3/pubsub/tx` / `t3/pubsub/rx` |
+| `z_multiboard` | Several boards and a PC: status of every board, commands per board (see [Several boards](#several-boards-and-a-pc)) | `t3/<node>/r5f/...` |
 
 Session mode and locator are shared by all examples and set in
 [`common/zenoh_session_config.h`](common/zenoh_session_config.h):
@@ -267,6 +268,175 @@ multicast traffic of the board.
 
 > **Common mistake**: `zenohd -l udp/192.168.200.2:7447` fails with `EADDRNOTAVAIL` (os error 99)
 > if `rpmsg0` is not yet configured. Listen on `0.0.0.0` / `[::]` instead.
+
+#### Several boards and a PC
+
+Each R5F is a client of the `zenohd` of its own board, as above. Connecting
+the `zenohd` of the boards to each other (and a PC to any of them) puts every
+R5F in one Zenoh network; the routers forward the data between the links.
+
+```
+ board o1-a                                  board o1-b
+ R5F z_multiboard ── rpmsg0 ── zenohd ◄─ Wi-Fi ─► zenohd ── rpmsg0 ── R5F z_multiboard
+                                 ▲                   ▲
+                                 └──── Wi-Fi ── PC ──┘  (z_sub / z_put / REST)
+```
+
+1. Build one `z_multiboard` firmware per board, each with its own name:
+
+   ```bash
+   cmake -B build-o1-a ... -DZENOH_TI_AM67A_IPC=ON -DZENOH_NODE_NAME=o1-a
+   cmake --build build-o1-a --target z_multiboard
+   ```
+
+   | Key expression | Direction | Content |
+   |---|---|---|
+   | `t3/<node>/r5f/status` | R5F → all, every second | `"<node> #<n> up <s> s rx <k>"`, `k` = status messages received from the other boards |
+   | `t3/*/r5f/status` | all → R5F | status of the other boards, printed as `<- ...` in trace0 |
+   | `t3/<node>/r5f/cmd`, `t3/all/r5f/cmd` | PC → one / every R5F | any text, printed as `cmd '...'` |
+   | `t3/<node>/r5f/ack` | R5F → all | `"<node> ack <command>"` |
+
+2. Connect the routers. Multicast scouting does not cross IP subnets and many
+   Wi-Fi access points filter multicast, so give each `zenohd` the Wi-Fi
+   address of the other board (one direction is enough). With a systemd unit,
+   as a drop-in `/etc/systemd/system/zenohd.service.d/multiboard.conf`:
+
+   ```ini
+   [Service]
+   ExecStart=
+   ExecStart=/usr/bin/zenohd -c /etc/zenoh/zenohd.json5 -e tcp/<wifi address of the other board>:7447
+   ```
+
+   then `systemctl daemon-reload && systemctl restart zenohd`. Every board has
+   `rpmsg0` = 192.168.200.2 and `usb0` = 192.168.7.2, so always use the Wi-Fi
+   (or Ethernet) address between boards, never these.
+
+3. From the PC, connect to any board:
+
+   ```bash
+   z_sub -m client -e tcp/<board>:7447 -k 't3/*/r5f/**'               # status and acks of every board
+   z_put -m client -e tcp/<board>:7447 -k t3/o1-b/r5f/cmd -p led-on    # one board
+   z_put -m client -e tcp/<board>:7447 -k t3/all/r5f/cmd  -p hello     # every board
+   ```
+
+Tested with two O1 boards (`o1-a`, `o1-b`, zenoh 1.10.2) on Wi-Fi
+(10.0.10.0/23), `o1-b` connecting to `o1-a`, and a PC on wired LAN
+(10.0.1.0/23), a different subnet:
+
+- Each R5F receives the status of the other board every second, in both
+  directions across the router link.
+- A PC subscriber connected to `o1-b` sees the status of both nodes.
+- A command to `t3/o1-b/r5f/cmd` sent through `o1-a`, a command to
+  `t3/o1-a/r5f/cmd` sent through `o1-b` and a `t3/all/r5f/cmd` are all
+  answered with the matching acks.
+
+#### QUIC instead of UDP
+
+With `-DZ_FEATURE_LINK_QUIC=1` the IPC examples connect to `zenohd` over QUIC
+(`quic/192.168.200.2:7449`): TLS 1.3, the `zenohd` certificate checked
+against a CA built into the firmware. The link uses ngtcp2, picotls and Mbed
+TLS (all MIT or Apache-2.0, see `docs/config.rst`).
+
+```
+R5F z_pubsub ── QUIC/UDP ── rpmsg0 ── zenoh-quic-relay :7449 ── zenohd quic/127.0.0.1:7450
+```
+
+1. Build the libraries for the R5F, once:
+
+   ```bash
+   CGT_TI_ARM_CLANG_PATH=/opt/ti/ti-cgt-armllvm_4.0.4.LTS \
+       tools/quic/build-deps.sh ti-r5f /opt/zenoh-quic-r5f
+   ```
+
+2. Make a CA and a `zenohd` certificate for the address the R5F connects to
+   (the R5F checks the IP address against the certificate):
+
+   ```bash
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+       -subj /CN=zenoh-ca -keyout ca.key -out ca.pem
+   openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+       -subj /CN=gemstone-zenohd -keyout zenohd-quic.key -out zenohd-quic.csr
+   openssl x509 -req -in zenohd-quic.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 825 \
+       -extfile <(echo subjectAltName=IP:192.168.200.2) -out zenohd-quic.pem
+   ```
+
+3. Configure and build with the CA (`ZENOH_QUIC` is on by default once
+   `Z_FEATURE_LINK_QUIC=1`):
+
+   ```bash
+   cmake -B build-quic ... -DZENOH_TI_AM67A_IPC=ON \
+       -DZ_FEATURE_LINK_QUIC=1 -DZ_QUIC_DEPS_PREFIX=/opt/zenoh-quic-r5f \
+       -DZENOH_QUIC_CA_FILE=ca.pem
+   cmake --build build-quic --target examples -j$(nproc)
+   ```
+
+   `ZENOH_QUIC_HEAP_SIZE` (default 512 KB) is the C library heap that
+   ngtcp2, picotls and Mbed TLS allocate from. `z_pub` and `z_pubsub` print
+   its use every 10 s (`C heap: free …, lowest …`); one session took about
+   170 KB at its peak, also under bursts of 3000-byte messages.
+
+4. On the board, `zenohd` listens on QUIC on the loopback, with the files of
+   `linux/`:
+
+   ```bash
+   sudo install -d /etc/zenoh/quic
+   sudo install -m 644 zenohd-quic.pem /etc/zenoh/quic/
+   sudo install -m 600 zenohd-quic.key /etc/zenoh/quic/
+   sudo install -m 644 linux/zenohd-quic.conf /etc/systemd/system/zenohd.service.d/quic.conf
+   sudo install -m 755 linux/zenoh-quic-relay.py linux/r5start-quic.sh /usr/local/sbin/
+   sudo install -m 644 linux/zenoh-quic-relay.service /etc/systemd/system/
+   ```
+
+   `/etc/zenoh/zenohd-quic.json5` is `/etc/zenoh/zenohd.json5` with:
+
+   ```json5
+   listen: { endpoints: ["tcp/[::]:7447", "udp/[::]:7447", "quic/127.0.0.1:7450"] },
+   transport: { link: { tls: {
+     listen_certificate: "/etc/zenoh/quic/zenohd-quic.pem",
+     listen_private_key: "/run/credentials/zenohd.service/zenohd-quic.key",
+   } } },
+   ```
+
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now zenoh-quic-relay
+   sudo systemctl restart zenohd
+   ```
+
+5. Start the firmware with `r5start-quic.sh`, every time:
+
+   ```bash
+   sudo /usr/local/sbin/r5start-quic.sh zenoh/z_pubsub.out
+   ```
+
+   **Entropy.** No hardware RNG is reachable from the main R5F, so TLS takes
+   its randomness from a 64-byte seed in the firmware image (after the marker
+   `ZP-QUIC-SEED-v1`, see `common/zenoh_quic_platform.c`). The script writes
+   a new seed from `/dev/urandom`, starts the core (remoteproc copies the
+   image during `start`) and zeroes the seed in the file again. A start
+   without the script, e.g. by remoteproc at boot, thus finds no seed and
+   refuses QUIC (`QUIC: psa_crypto_init failed (-148), no entropy?`) instead
+   of reusing an old one, which would give related TLS keys.
+
+Why the relay: QUIC datagrams are at least 1200 bytes, `rpmsg0` carries 478.
+lwIP reassembles IP fragments, but `zenohd` (quinn) sets the "don't fragment"
+bit on everything it sends, so its datagrams to the R5F fail with `EMSGSIZE`
+and the handshake never completes. `zenoh-quic-relay.py` resends them from a
+socket that may fragment. The R5F → Linux direction is fragmented by lwIP
+and needs nothing. The relay never blocks: a datagram it cannot send is
+dropped and QUIC retransmits it. Splitting frames inside `rpmsg_net` would
+make the relay unnecessary.
+
+On the R5F, the certificate validity dates are not checked (no wall clock);
+the chain, the signature and the IP address are.
+
+Tested on an O1 (zenoh 1.10.2, `z_pubsub`): handshake in about 110 ms,
+R5F → PC and PC → R5F through `zenohd`, a 3000-byte message to the R5F (zenoh
+fragments plus IP fragments), bursts of 50 × 1.5 kB and 50 × 3 kB messages
+while the R5F published every second (90/90 received in 90 s), automatic
+reconnection with the subscriptions restored after a restart of `zenohd`
+and of the relay, `stop` during logging (8/8), more than an hour of
+uptime, and the refusal of an unseeded image.
 
 #### Stopping and reloading the firmware
 

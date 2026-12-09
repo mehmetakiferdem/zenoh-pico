@@ -112,6 +112,12 @@ static void z_pub_task(void *arg) {
 
         if ((idx % PUB_POOL_STAT_N) == (PUB_POOL_STAT_N - 1U)) {
             z_mem_pool_print_stats();
+#if defined(ZENOH_QUIC)
+            size_t hfree, hmin, hlargest;
+            zp_quic_heap_stats(&hfree, &hmin, &hlargest);
+            DebugP_log("[z_pub] C heap: free %u, lowest %u, largest block %u\r\n", (unsigned)hfree,
+                       (unsigned)hmin, (unsigned)hlargest);
+#endif
         }
 
         vTaskDelay(pdMS_TO_TICKS(PUB_PERIOD_MS));

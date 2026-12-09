@@ -27,6 +27,9 @@
  *   - Peer mode does not negotiate the batch size: every peer of the group
  *     must use BATCH_MULTICAST_SIZE (450 B in IPC builds), e.g. zenoh
  *     "transport/link/tx/batch_size: 450".
+ *   - ZENOH_QUIC: client over QUIC (TLS 1.3) instead of UDP. The root CA
+ *     that signed the zenohd certificate is built in (ZENOH_QUIC_CA_FILE,
+ *     base64 in zenoh_quic_ca.h); see README.md for the zenohd side.
  *   - zenoh_session_open() retries z_open(): the R5F firmware usually boots
  *     before zenohd is up on Linux (remoteproc starts it early in boot).
  */
@@ -44,7 +47,11 @@
 #endif
 
 #ifndef ZENOH_ROUTER_LOCATOR
-#if defined(ZENOH_TI_AM67A_IPC)
+#if defined(ZENOH_QUIC)
+/* QUIC (examples built with -DZENOH_QUIC=ON): UDP 7447 is the UDP link of
+ * zenohd; on 7449 linux/zenoh-quic-relay.py forwards to its QUIC listener. */
+#define ZENOH_ROUTER_LOCATOR "quic/192.168.200.2:7449"
+#elif defined(ZENOH_TI_AM67A_IPC)
 #define ZENOH_ROUTER_LOCATOR "udp/192.168.200.2:7447" /* zenohd on Linux (rpmsg0) */
 #else
 #define ZENOH_ROUTER_LOCATOR "udp/192.168.1.100:7447"
@@ -81,6 +88,14 @@
 #include "task.h"
 #include <zenoh-pico.h>
 
+#if defined(ZENOH_QUIC)
+#include "zenoh_quic_ca.h" /* generated: ZENOH_QUIC_CA_BASE64 */
+#include "zenoh_quic_platform.h"
+#if CLIENT_OR_PEER != 0
+#error "ZENOH_QUIC needs client mode (CLIENT_OR_PEER=0)"
+#endif
+#endif
+
 /* Build the session config from ZENOH_MODE / ZENOH_LOCATOR and open it,
  * retrying until it succeeds (or ZENOH_OPEN_MAX_TRIES attempts).
  * Returns the last z_open() result: 0 on success, < 0 on failure. */
@@ -94,6 +109,10 @@ static inline z_result_t zenoh_session_open(z_owned_session_t *session, const ch
         zp_config_insert(z_loan_mut(cfg), Z_CONFIG_CONNECT_KEY, ZENOH_LOCATOR);
 #else
         zp_config_insert(z_loan_mut(cfg), Z_CONFIG_LISTEN_KEY, ZENOH_LOCATOR);
+#endif
+#if defined(ZENOH_QUIC)
+        zp_quic_platform_init();
+        zp_config_insert(z_loan_mut(cfg), Z_CONFIG_TLS_ROOT_CA_CERTIFICATE_BASE64_KEY, ZENOH_QUIC_CA_BASE64);
 #endif
         rc = z_open(session, z_move(cfg), NULL);
         if (rc >= 0) {
